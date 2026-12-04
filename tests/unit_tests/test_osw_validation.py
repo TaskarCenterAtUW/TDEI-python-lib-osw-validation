@@ -466,7 +466,7 @@ class TestOSWValidation(unittest.TestCase):
                 f'Expected the legacy file names to be listed; got: {result.errors}',
             )
 
-    def test_jsonschema_rs_pin_is_0_33_0(self):
+    def test_jsonschema_rs_pin_is_0_64_1(self):
         requirements_path = os.path.join(SRC_DIR, 'requirements.txt')
         setup_path = os.path.join(SRC_DIR, 'setup.py')
 
@@ -475,8 +475,8 @@ class TestOSWValidation(unittest.TestCase):
         with open(setup_path, 'r', encoding='utf-8') as f:
             setup_content = f.read()
 
-        self.assertIn('jsonschema_rs==0.33.0', requirements_content)
-        self.assertIn('jsonschema_rs==0.33.0', setup_content)
+        self.assertIn('jsonschema_rs==0.64.1', requirements_content)
+        self.assertIn('jsonschema_rs==0.64.1', setup_content)
 
 
 if __name__ == '__main__':
