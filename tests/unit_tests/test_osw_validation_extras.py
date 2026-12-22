@@ -998,18 +998,18 @@ class TestOSWValidationInternals(unittest.TestCase):
 
     def test_pick_schema_by_schema_url(self):
         v = OSWValidation(zipfile_path="dummy.zip")
-        self.assertEqual(
-            v.pick_schema_for_file("/x/nodes.json", {"$schema": "https://sidewalks.washington.edu/opensidewalks/0.3/nodes.schema.json"}),
-            v.dataset_schema_paths["nodes"],
-        )
-        self.assertEqual(
-            v.pick_schema_for_file("/x/general.json", {"$schema": "https://sidewalks.washington.edu/opensidewalks/0.3/schema.json"}),
-            v.line_schema_path,
-        )
-        self.assertEqual(
-            v.pick_schema_for_file("/x/general.json", {"$schema": "https://sidewalks.washington.edu/opensidewalks/0.2/schema.json"}),
-            v.line_schema_path,
-        )
+        # 0.2 has no schema files of its own and is checked against 0.3
+        for version, file_version in (("0.2", "0.3"), ("0.3", "0.3"), ("0.4", "0.4")):
+            base = f"https://sidewalks.washington.edu/opensidewalks/{version}"
+            with self.subTest(version=version):
+                self.assertEqual(
+                    os.path.basename(v.pick_schema_for_file("/x/nodes.json", {"$schema": f"{base}/nodes.schema.json"})),
+                    f"opensidewalks.nodes.schema-{file_version}.json",
+                )
+                self.assertEqual(
+                    os.path.basename(v.pick_schema_for_file("/x/general.json", {"$schema": f"{base}/schema.json"})),
+                    f"opensidewalks.edges.schema-{file_version}.json",
+                )
 
     def test_pick_schema_filename_fallback(self):
         v = OSWValidation(zipfile_path="dummy.zip")
