@@ -1,9 +1,11 @@
 import json
 import re
 from decimal import Decimal
-from typing import Any, List, Optional
+from types import SimpleNamespace
+from typing import Any, Dict, Iterator, List, Optional
 
 import geopandas as gpd
+import jsonschema_rs
 
 
 def _coordinate_values_exceed_decimal_places(values: Any, max_decimal_places: int) -> bool:
@@ -242,6 +244,21 @@ def _with_path(err, msg: str) -> str:
     return f"{msg} (at: {path})"
 
 
+def _describe_accepted_values(branches: Any) -> Optional[str]:
+    """Describe a field-level union of numbers and constants: `unknown or a number`."""
+    if not isinstance(branches, list):
+        return None
+    parts = []
+    for branch in branches:
+        if isinstance(branch, dict) and "const" in branch:
+            parts.append(str(branch["const"]))
+        elif isinstance(branch, dict) and branch.get("type") == "number":
+            parts.append("a number")
+        else:
+            return None
+    return " or ".join(parts) or None
+
+
 def _pretty_message(err, schema) -> str:
     """
     Convert a jsonschema_rs error to a concise, user-friendly string.
@@ -284,6 +301,16 @@ def _pretty_message(err, schema) -> str:
 
             crawl(sub)
 
+            accepted = _describe_accepted_values(sub)
+            if accepted and not required:
+                path = list(getattr(err, "instance_path", []) or [])
+                field = path[-1] if path and isinstance(path[-1], str) else "value"
+                got = (getattr(err, "message", "") or "").split(" is not valid under any", 1)[0].strip('"')
+                return (
+                    f"Invalid value at '{field}': '{got}'. "
+                    f"Acceptable values are {accepted}, provide a valid value and retry again."
+                )
+
             if required:
                 props = ", ".join(sorted(required))
                 return _with_path(err, _add_additional_properties_hint(f"must include one of: {props}"))
@@ -317,3 +344,128 @@ def _rank_for(err) -> tuple:
     )
     length = len(getattr(err, "message", "") or "")
     return (order, length)
+
+
+def _inline_refs(node: Any, definitions: Dict[str, Any], seen: tuple = ()) -> Any:
+    """Return `node` with local `#/definitions/...` references expanded."""
+    if isinstance(node, list):
+        return [_inline_refs(child, definitions, seen) for child in node]
+    if not isinstance(node, dict):
+        return node
+    ref = node.get("$ref")
+    if isinstance(ref, str):
+        name = ref.rsplit("/", 1)[-1]
+        if name in seen or name not in definitions:
+            return {}  # recursive or external: accept anything, this is only used to explain errors
+        return _inline_refs(definitions[name], definitions, seen + (name,))
+    return {key: _inline_refs(child, definitions, seen) for key, child in node.items()}
+
+
+class _FeatureType:
+    """One `anyOf` branch of a schema, e.g. Sidewalk, and the tags that identify it."""
+
+    def __init__(self, schema: Dict[str, Any]):
+        self.schema = schema
+        fields = schema.get("properties", {}).get("properties", {})
+        self.properties = fields.get("properties", {})
+        # Required enum fields identify the type: highway=footway + footway=sidewalk
+        self.tags = {
+            key: self.properties[key]["enum"]
+            for key in fields.get("required", [])
+            if isinstance(self.properties.get(key, {}).get("enum"), list)
+        }
+
+    def failing_tags(self, props: Dict[str, Any]) -> List[str]:
+        return [key for key, allowed in self.tags.items() if props.get(key) not in allowed]
+
+    def with_tag_values(self, tag: str, values: List[Any]) -> "_FeatureType":
+        """Copy of this type whose `tag` accepts (and so reports) all of `values`."""
+        fields = self.schema["properties"]["properties"]
+        properties = {**self.properties, tag: {**self.properties[tag], "enum": values}}
+        return _FeatureType({
+            **self.schema,
+            "properties": {
+                **self.schema["properties"],
+                "properties": {**fields, "properties": properties},
+            },
+        })
+
+    def errors(self, feature: Any) -> list:
+        return list(jsonschema_rs.Draft7Validator(self.schema).iter_errors(feature))
+
+
+def _candidate_types(feature: Any, types: List[_FeatureType]) -> List[_FeatureType]:
+    """Return the feature types the author most plausibly meant."""
+    props = feature.get("properties") if isinstance(feature, dict) else None
+    if not isinstance(props, dict):
+        return types[:1]
+
+    failing = [(feature_type, feature_type.failing_tags(props)) for feature_type in types]
+    matches = [feature_type for feature_type, tags in failing if not tags]
+    best = max(matches, key=lambda feature_type: len(feature_type.tags), default=None)
+    best_tag_count = len(best.tags) if best else 0
+    best_properties = best.properties if best else {}
+
+    # One tag away from a more specific type
+    near = [
+        (feature_type, tags[0]) for feature_type, tags in failing
+        if len(tags) == 1 and len(feature_type.tags) > best_tag_count
+    ]
+
+    # ...because its value is wrong: footway=bogus, highway=bogus
+    misvalued = [(t, tag) for t, tag in near if tag in props and tag not in best_properties]
+    if misvalued:
+        accepted: Dict[str, List[Any]] = {}
+        for feature_type, tag in misvalued:
+            values = accepted.setdefault(tag, [])
+            values.extend(v for v in feature_type.tags[tag] if v not in values)
+        return [t.with_tag_values(tag, accepted[tag]) for t, tag in misvalued]
+
+    # ...or because it is absent: surface without highway. Keep the types that
+    # account for most of the properties an untagged feature may not carry.
+    if best_tag_count == 0:
+        unexpected = {k for k in props if not k.startswith("ext:") and k not in best_properties}
+        absent = [(t, len(unexpected & set(t.properties))) for t, tag in near if tag not in props]
+        most_explained = max((count for _, count in absent), default=0)
+        if most_explained:
+            return [t for t, count in absent if count == most_explained]
+
+    return [best] if best else types
+
+
+def iter_specific_errors(validator, schema: Dict[str, Any], data: Any) -> Iterator[Any]:
+    """Yield schema errors, replacing opaque feature-level `anyOf` failures.
+
+    OSW 0.4 schemas describe a feature as `anyOf` a list of `$ref`ed types, so any
+    mistake is reported only as "<entire feature> is not valid under any of the
+    schemas". Work out which type was meant and yield that type's own errors.
+    """
+    types: Optional[List[_FeatureType]] = None
+    for err in validator.iter_errors(data):
+        path = list(getattr(err, "instance_path", None) or [])
+        if not (_err_kind(err) == "AnyOf" and len(path) == 2 and path[0] == "features"):
+            yield err
+            continue
+
+        if types is None:
+            items = schema.get("properties", {}).get("features", {}).get("items", {})
+            branches = items.get("anyOf", []) if isinstance(items, dict) else []
+            types = [
+                _FeatureType(_inline_refs(branch, schema.get("definitions", {})))
+                for branch in branches
+            ]
+        feature = data["features"][path[1]]
+        attempts = [(t, t.errors(feature)) for t in _candidate_types(feature, types)]
+        feature_type, errors = min(attempts, key=lambda attempt: len(attempt[1]), default=(None, []))
+        if not errors:
+            yield err  # never let a rejected feature pass because it could not be explained
+            continue
+
+        for nested in errors:
+            yield SimpleNamespace(
+                message=nested.message,
+                kind=nested.kind,
+                instance_path=path + list(nested.instance_path),
+                schema_path=list(nested.schema_path),
+                branch_schema=feature_type.schema,
+            )
