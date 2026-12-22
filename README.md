@@ -17,6 +17,8 @@ This package validates OSW GeoJSON datasets packaged as a ZIP file.
 - Extracts the provided ZIP file
 - Finds supported OSW dataset files inside the extracted directory
 - Validates each file (`edges`, `lines`, `nodes`, `points`, `polygons`, and `zones`) against the matching schema
+- Supports OSW schema versions 0.2, 0.3 and 0.4, chosen per file from its `$schema` URI. Files with a missing or unknown version are checked against 0.4 and fail with a `$schema` error
+- Rejects datasets that mix 0.4 files with 0.2 or 0.3 files; mixing 0.2 and 0.3 is allowed
 - Performs an upfront data-quality check for actual null and numeric NaN values in `ext:*` extension properties (for example JSON `null` or numeric `NaN`; string values like `"null"` and `"nan"` are not rejected by this precheck)
 - Runs cross-file integrity checks such as duplicate `_id` detection and edge or zone references back to nodes
 - Returns a `ValidationResult` object with `is_valid`, `errors`, and `issues`
@@ -90,7 +92,7 @@ geometries, and line geometries in point datasets remain invalid.
   - first 5 values joined by `|`
   - followed by `| and N more` when applicable.
 
-You can also override schemas:
+You can also override schemas. An override applies whatever version a file declares:
 
 ```python
 from python_osw_validation import OSWValidation
@@ -98,8 +100,8 @@ from python_osw_validation import OSWValidation
 validator = OSWValidation(
     zipfile_path='<Zip file path>',
     schema_paths={
-        'nodes': 'path/to/opensidewalks.nodes.schema-0.3.json',
-        'edges': 'path/to/opensidewalks.edges.schema-0.3.json',
+        'nodes': 'path/to/opensidewalks.nodes.schema-0.4.json',
+        'edges': 'path/to/opensidewalks.edges.schema-0.4.json',
     },
 )
 ```

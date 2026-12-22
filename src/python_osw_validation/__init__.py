@@ -3,6 +3,7 @@ import gc
 import json
 import math
 import numbers
+import re
 from typing import Dict, Any, Optional, List, Tuple
 import geopandas as gpd
 import jsonschema_rs
@@ -22,17 +23,30 @@ from .helpers import (
     _pretty_message,
     _read_geojson_without_ext,
     _geojson_features_exceeding_coordinate_precision,
+    iter_specific_errors,
 )
 
 SCHEMA_PATH = os.path.join(os.path.dirname(__file__), 'schema')
-DEFAULT_DATASET_SCHEMAS = {
-    "edges": os.path.join(SCHEMA_PATH, 'opensidewalks.edges.schema-0.3.json'),
-    "lines": os.path.join(SCHEMA_PATH, 'opensidewalks.lines.schema-0.3.json'),
-    "nodes": os.path.join(SCHEMA_PATH, 'opensidewalks.nodes.schema-0.3.json'),
-    "points": os.path.join(SCHEMA_PATH, 'opensidewalks.points.schema-0.3.json'),
-    "polygons": os.path.join(SCHEMA_PATH, 'opensidewalks.polygons.schema-0.3.json'),
-    "zones": os.path.join(SCHEMA_PATH, 'opensidewalks.zones.schema-0.3.json'),
+DATASET_KEYS = ("edges", "lines", "nodes", "points", "polygons", "zones")
+DEFAULT_SCHEMA_VERSION = "0.4"
+
+
+def _dataset_schemas_for(schema_file_version: str) -> Dict[str, str]:
+    return {
+        key: os.path.join(SCHEMA_PATH, f'opensidewalks.{key}.schema-{schema_file_version}.json')
+        for key in DATASET_KEYS
+    }
+
+
+# Dataset version declared in `$schema` -> bundled schema files. 0.2 has no files
+# of its own: it is checked against 0.3 plus `_contains_disallowed_features_for_02`.
+DATASET_SCHEMAS_BY_VERSION = {
+    "0.2": _dataset_schemas_for("0.3"),
+    "0.3": _dataset_schemas_for("0.3"),
+    "0.4": _dataset_schemas_for("0.4"),
 }
+DEFAULT_DATASET_SCHEMAS = DATASET_SCHEMAS_BY_VERSION[DEFAULT_SCHEMA_VERSION]
+_SCHEMA_VERSION_RE = re.compile(r'/opensidewalks/(\d+\.\d+)/', re.IGNORECASE)
 
 COORDINATE_PRECISION_REMEDY = (
     "Reduce them to at most {limit} decimal places; "
@@ -66,6 +80,7 @@ class ValidationResult:
 
 class OSWValidation:
     default_schema_file_path_03 = os.path.join(SCHEMA_PATH, 'opensidewalks.schema-0.3.json')
+    default_schema_file_path_04 = os.path.join(SCHEMA_PATH, 'opensidewalks.schema-0.4.json')
 
     # per-geometry defaults
     default_point_schema = DEFAULT_DATASET_SCHEMAS['points']
@@ -96,10 +111,11 @@ class OSWValidation:
         # Legacy single schema (if set, used for all)
         self.schema_file_path = schema_file_path  # may be None
 
-        # Dataset-specific schemas (override via schema_paths)
-        self.dataset_schema_paths = {**DEFAULT_DATASET_SCHEMAS}
-        if schema_paths:
-            self.dataset_schema_paths.update({k: v for k, v in schema_paths.items() if v})
+        # Dataset-specific schemas (override via schema_paths). These are the paths
+        # used when a file declares no known version; overrides apply to every version.
+        self._schema_path_overrides = {k: v for k, v in (schema_paths or {}).items() if v}
+        self._line_schema_override = line_schema_path or self._schema_path_overrides.get('edges')
+        self.dataset_schema_paths = {**DEFAULT_DATASET_SCHEMAS, **self._schema_path_overrides}
 
         # Per-geometry schemas (with defaults)
         self.point_schema_path = point_schema_path or self.dataset_schema_paths['points']
@@ -480,6 +496,63 @@ class OSWValidation:
                 return key
         return None
 
+    def _declared_schema_version(self, schema_url: Any) -> Optional[str]:
+        """Return the supported OSW version in `$schema`, or None if missing or unknown."""
+        if isinstance(schema_url, str):
+            match = _SCHEMA_VERSION_RE.search(schema_url)
+            if match and match.group(1) in DATASET_SCHEMAS_BY_VERSION:
+                return match.group(1)
+        return None
+
+    def _schema_version_from_url(self, schema_url: Any) -> str:
+        """Return the supported OSW version declared by `$schema`.
+
+        A missing or unknown version falls back to the default, whose schema then
+        reports the bad `$schema` value itself.
+        """
+        return self._declared_schema_version(schema_url) or DEFAULT_SCHEMA_VERSION
+
+    def _check_same_schema(self, file_paths) -> bool:
+        """Log an error when the dataset files are checked against different OSW schemas.
+
+        What counts is the schema, not the declared version: 0.2 and 0.3 share the
+        bundled 0.3 schemas, so they may be mixed. Files with a schema override do not
+        use the bundled schemas and are skipped. So are unreadable files and missing or
+        unknown versions: parsing and schema validation report those.
+        """
+        if self.schema_file_path:
+            return True
+
+        files_by_version: Dict[str, List[str]] = {}
+        for file_path in file_paths:
+            if self._schema_key_from_text(str(file_path)) in self._schema_path_overrides:
+                continue
+            try:
+                with open(str(file_path), 'r', encoding='utf-8') as file:
+                    data = json.load(file)
+            except (OSError, ValueError):
+                continue
+            version = self._declared_schema_version(data.get('$schema')) if isinstance(data, dict) else None
+            if version:
+                files_by_version.setdefault(version, []).append(os.path.basename(str(file_path)))
+
+        if len({DATASET_SCHEMAS_BY_VERSION[version]['edges'] for version in files_by_version}) <= 1:
+            return True
+
+        found = "; ".join(
+            f"{version} in {', '.join(sorted(files_by_version[version]))}"
+            for version in sorted(files_by_version)
+        )
+        self.log_errors(
+            message=(
+                "All files in a dataset must use the same OSW schema. 0.4 files cannot be mixed "
+                f"with 0.2 or 0.3 files. Found {found}. Update '$schema' so they match and retry again."
+            ),
+            filename=os.path.basename(self.zipfile_path) if self.zipfile_path else None,
+            feature_index=None,
+        )
+        return False
+
     def _is_nullish_value(self, value: Any) -> bool:
         if value is None:
             return True
@@ -565,16 +638,16 @@ class OSWValidation:
         if self.schema_file_path:
             return self.schema_file_path
 
-        basename = os.path.basename(file_path)
-        schema_key = self._schema_key_from_text(basename)
-        if schema_key and schema_key in self.dataset_schema_paths:
-            return self.dataset_schema_paths[schema_key]
+        schema_url = geojson_data.get('$schema')
+        schema_key = (
+            self._schema_key_from_text(os.path.basename(file_path))
+            or self._schema_key_from_schema_url(schema_url)
+        )
+        version_schemas = DATASET_SCHEMAS_BY_VERSION[self._schema_version_from_url(schema_url)]
+        if schema_key:
+            return self._schema_path_overrides.get(schema_key) or version_schemas[schema_key]
 
-        schema_key = self._schema_key_from_schema_url(geojson_data.get('$schema'))
-        if schema_key and schema_key in self.dataset_schema_paths:
-            return self.dataset_schema_paths[schema_key]
-
-        return self.line_schema_path
+        return self._line_schema_override or version_schemas['edges']
 
     # ----------------------------
     # Core validation entrypoint
@@ -621,6 +694,9 @@ class OSWValidation:
                 dataset_key = dataset_key_for_filename(basename)
                 if dataset_key:
                     self.dataset_filenames[dataset_key] = basename
+
+            if not self._check_same_schema(getattr(validator, 'files', []) or []):
+                return _finalize(False)
 
             if not self._check_coordinate_precision(
                 list(getattr(validator, 'files', []) or [])
@@ -985,7 +1061,7 @@ class OSWValidation:
         collected_issues: List[Dict[str, Any]] = []
 
         # --- STREAM over errors; STOP as soon as legacy hits the cap ---
-        for err in validator.iter_errors(geojson_data):
+        for err in iter_specific_errors(validator, schema, geojson_data):
             # legacy list (for backward compatibility)
             if legacy_count < max_errors:
                 raw_msg = _add_additional_properties_hint(getattr(err, "message", "") or "")
@@ -1000,7 +1076,7 @@ class OSWValidation:
             collected_issues.append({
                 "filename": filename,
                 "feature_index": fidx if fidx is not None else -1,
-                "error_message": [_pretty_message(err, schema)],
+                "error_message": [_pretty_message(err, getattr(err, 'branch_schema', schema))],
                 "_kind": _err_kind(err),
             })
 

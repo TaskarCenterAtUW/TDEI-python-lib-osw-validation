@@ -1,5 +1,13 @@
 # Change log
 
+### 0.6.0 - 2026-12-22
+- Added [#4778](https://dev.azure.com/TDEI-UW/TDEI/_workitems/edit/4778): support for OSW schema 0.4, using the schema files from the upstream `0.4` release, plus `minItems: 1` on `features` (as in the bundled 0.3 schemas) so an empty file gets a clear error. Datasets declaring 0.2, 0.3 and 0.4 are all supported.
+- The schema is now chosen per file from the version in its `$schema` URI. 0.2 and 0.3 datasets validate exactly as before (0.2 against the 0.3 schemas plus the 0.2 restriction check). A missing or unknown version is checked against 0.4, which reports the `$schema` problem.
+- Datasets that mix 0.4 files with 0.2 or 0.3 files are rejected, with an error listing the version found in each file. Mixing 0.2 and 0.3 is still accepted, because both use the same schema. Files with a schema override are not compared.
+- `schema_file_path`, `schema_paths` and `line_schema_path` overrides still take precedence, whatever version a file declares.
+- `DEFAULT_DATASET_SCHEMAS`, and the default `dataset_schema_paths` on a validator, now point at the 0.4 files.
+- Features that fail a 0.4 schema are reported with the specific problem (field, value and accepted values) for the feature type they most resemble, instead of a dump of the whole feature.
+
 ### 0.5.2 - 2026-11-26
 - Fixed [#4737](https://dev.azure.com/TDEI-UW/TDEI/_workitems/edit/4737): dropped support for the deprecated `.OSW.geojson` filename convention. Only `<dataset>.geojson` and `*.<dataset>.geojson` are accepted now, so files such as `b.graph.nodes.OSW.geojson` and `b.graph.edges.OSW.geojson` are reported as unsupported `.geojson` files instead of being validated.
 - Legacy names are also no longer used to pick a dataset schema, so a file named `nodes.OSW.geojson` is not validated against the nodes schema.
